@@ -23,6 +23,7 @@ export function PorscheConnectModal({
   const [captchaImage, setCaptchaImage] = useState(null);
   const [captchaSession, setCaptchaSession] = useState(null);
   const [captchaCode, setCaptchaCode] = useState('');
+  const [loginFlowId, setLoginFlowId] = useState(null);
 
   // Check server availability and existing session on mount
   useEffect(() => {
@@ -78,6 +79,7 @@ export function PorscheConnectModal({
       if (result.captchaRequired) {
         setCaptchaImage(result.captchaImage);
         setCaptchaSession(result.captchaSession);
+        setLoginFlowId(result.loginFlowId);  // Save loginFlowId for correlation
         setCaptchaCode('');
         setStep('captcha');
         setLoading(false);
@@ -114,7 +116,11 @@ export function PorscheConnectModal({
 
   const handleCaptchaSubmit = async (e) => {
     e.preventDefault();
-    await handleLogin(null, { code: captchaCode, session: captchaSession });
+    await handleLogin(null, {
+      code: captchaCode,
+      session: captchaSession,
+      loginFlowId: loginFlowId  // Pass loginFlowId to maintain correlation
+    });
   };
 
   const handleFetchData = async () => {

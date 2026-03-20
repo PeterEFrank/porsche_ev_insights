@@ -12,8 +12,13 @@
     "predeploy": "npm run build",
     "deploy": "gh-pages -d dist",
     "server": "cd server && npm start",
+    "login-server": "cd login-server && npm start",
     "server:install": "cd server && npm install",
-    "dev:full": "concurrently \"npm run dev\" \"npm run server\""
+    "login-server:install": "cd login-server && npm install",
+    "dev:full": "concurrently \"npm run dev\" \"npm run server\" \"npm run login-server\"",
+    "kafka:start": "docker-compose up -d",
+    "kafka:stop": "docker-compose down",
+    "kafka:logs": "docker-compose logs -f kafka"
   },
   "dependencies": {
     "autoprefixer": "^10.4.23",

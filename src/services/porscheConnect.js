@@ -85,10 +85,15 @@ export async function checkServerAvailable() {
  * @param {Object} captcha - Optional captcha data
  * @param {string} captcha.code - Captcha code entered by user
  * @param {string} captcha.session - Captcha session data from server (base64 encoded)
- * @returns {Promise<{sessionId: string, expiresIn: number} | {captchaRequired: true, captchaImage: string, captchaSession: string}>}
+ * @param {string} captcha.loginFlowId - Login flow correlation ID for multi-step flows
+ * @returns {Promise<{sessionId: string, expiresIn: number} | {captchaRequired: true, captchaImage: string, captchaSession: string, loginFlowId: string}>}
  */
 export async function login(email, password, captcha = null) {
   const body = { email, password };
+
+  // Generate or reuse login flow ID for correlating multi-step login attempts
+  const loginFlowId = captcha?.loginFlowId || crypto.randomUUID();
+  body.loginFlowId = loginFlowId;
 
   // Add captcha if provided
   // Dev server uses captchaState, Vercel uses captchaSession (stateless)
@@ -105,7 +110,10 @@ export async function login(email, password, captcha = null) {
   const loginUrl = IS_DEV ? `${API_BASE}/api/auth/login` : `${API_BASE}/api/porsche/login`;
   const response = await fetch(loginUrl, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Login-Flow-Id': loginFlowId  // Also send as header for easier backend access
+    },
     body: JSON.stringify(body)
   });
 
@@ -125,7 +133,8 @@ export async function login(email, password, captcha = null) {
     return {
       captchaRequired: true,
       captchaImage: data.captchaImage,
-      captchaSession: data.captchaSession || data.captchaState // Support both
+      captchaSession: data.captchaSession || data.captchaState, // Support both
+      loginFlowId: loginFlowId  // Return flow ID so it can be sent with captcha submission
     };
   }
 

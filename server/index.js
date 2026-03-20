@@ -5,6 +5,23 @@
  * and proxies API requests to avoid CORS issues in the browser.
  */
 
+// Initialize OpenTelemetry tracing BEFORE any other imports
+import './tracing.js';
+import rawLogger from './logger.js';
+import { createSafeLogger, hashEmail } from './pii-sanitizer.js';
+import { encrypt, decrypt } from './encryption.js';
+import { authRateLimiter, apiRateLimiter } from './rate-limiter.js';
+import {
+  recordLoginAttempt,
+  recordTokenRefresh,
+  recordSessionCreated,
+  recordSessionTerminated
+} from './metrics.js';
+import { publishLoginRequest } from './kafka-producer.js';
+import { getConsumer } from './kafka-client.js';
+import { v4 as uuidv4 } from 'uuid';
+import { trace } from '@opentelemetry/api';
+
 import express from 'express';
 import cors from 'cors';
 import fetch from 'node-fetch';
@@ -13,6 +30,9 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+
+// Wrap logger with automatic PII sanitization
+const logger = createSafeLogger(rawLogger);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -116,36 +136,70 @@ const tokenStore = new Map();
 // Temporary storage for captcha sessions (cookies needed for retry)
 const captchaSessionStore = new Map();
 
+// Pending login requests awaiting Kafka response
+// Maps requestId -> { resolve, reject, timer }
+const pendingLogins = new Map();
+
+/**
+ * Create session context for logging
+ * This allows tracking all logs for a specific session/user in Grafana
+ */
+function getSessionContext(sessionId, email) {
+  return {
+    session_id: sessionId || 'unknown',
+    user_hash: email ? hashEmail(email) : 'unknown',
+  };
+}
+
 // Load persisted tokens on startup
 function loadTokens() {
   try {
     if (fs.existsSync(TOKEN_FILE)) {
-      const data = JSON.parse(fs.readFileSync(TOKEN_FILE, 'utf8'));
+      const encryptionKey = process.env.TOKEN_ENCRYPTION_KEY;
+      if (!encryptionKey) {
+        logger.error('TOKEN_ENCRYPTION_KEY not set, cannot load tokens', { component: 'tokens' });
+        return;
+      }
+
+      const encryptedData = fs.readFileSync(TOKEN_FILE, 'utf8');
+      const decryptedData = decrypt(encryptedData, encryptionKey);
+      const data = JSON.parse(decryptedData);
+
       for (const [sessionId, session] of Object.entries(data)) {
         // Only load tokens that haven't expired (with 5 min buffer)
         if (session.expiresAt > Date.now() + 300000) {
           tokenStore.set(sessionId, session);
-          console.log(`[Tokens] Restored session for ${session.email}`);
+          logger.info('Restored session', { email: session.email, component: 'tokens' });
         } else if (session.refreshToken) {
           // Token expired but has refresh token - still load it, will refresh on use
           tokenStore.set(sessionId, session);
-          console.log(`[Tokens] Restored expired session for ${session.email} (will refresh)`);
+          logger.info('Restored expired session (will refresh)', { email: session.email, component: 'tokens' });
         }
       }
-      console.log(`[Tokens] Loaded ${tokenStore.size} session(s) from disk`);
+      logger.info('Loaded sessions from disk', { count: tokenStore.size, component: 'tokens' });
     }
   } catch (e) {
-    console.warn('[Tokens] Failed to load tokens:', e.message);
+    logger.warn('Failed to load tokens', { error: e.message, component: 'tokens' });
   }
 }
 
-// Save tokens to disk
+// Save tokens to disk (encrypted)
 function saveTokens() {
   try {
+    const encryptionKey = process.env.TOKEN_ENCRYPTION_KEY;
+    if (!encryptionKey) {
+      logger.error('TOKEN_ENCRYPTION_KEY not set, cannot save tokens', { component: 'tokens' });
+      return;
+    }
+
     const data = Object.fromEntries(tokenStore);
-    fs.writeFileSync(TOKEN_FILE, JSON.stringify(data, null, 2));
+    const jsonData = JSON.stringify(data, null, 2);
+    const encryptedData = encrypt(jsonData, encryptionKey);
+
+    // Write with secure permissions (0600 = read/write for owner only)
+    fs.writeFileSync(TOKEN_FILE, encryptedData, { mode: 0o600 });
   } catch (e) {
-    console.warn('[Tokens] Failed to save tokens:', e.message);
+    logger.warn('Failed to save tokens', { error: e.message, component: 'tokens' });
   }
 }
 
@@ -209,389 +263,142 @@ function resolveUrl(location, baseUrl) {
   }
 }
 
-// OAuth2 Authentication endpoint (updated for mobile app flow with PKCE)
-app.post('/api/auth/login', async (req, res) => {
-  const { email, password, captchaCode, captchaState } = req.body;
+// OAuth2 Authentication endpoint (Kafka-based microservices architecture)
+app.post('/api/auth/login', authRateLimiter, async (req, res) => {
+  const span = trace.getActiveSpan();
+  const { email, password, captchaCode, captchaState, loginFlowId } = req.body;
 
   if (!email || !password) {
     return res.status(400).json({ error: 'Email and password required' });
   }
 
-  console.log(`[Auth] Starting login for ${email}${captchaCode ? ' (with captcha)' : ''}`);
+  const requestId = uuidv4();
+  const ipAddress = req.ip || req.connection.remoteAddress;
+
+  // Extract login flow ID from header or body (correlation ID for multi-step flows)
+  const flowId = req.get('X-Login-Flow-Id') || loginFlowId;
+
+  logger.info('Sending login request to login-server', {
+    email,
+    trace_id: span?.spanContext().traceId,
+    request_id: requestId,
+    login_flow_id: flowId,  // Correlation ID for linking multi-step login attempts
+    withCaptcha: !!captchaCode,
+    component: 'auth'
+  });
+
+  // Create a promise that will be resolved by the Kafka consumer
+  const loginPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingLogins.delete(requestId);
+      reject(new Error('Login timeout - no response from login server'));
+    }, 30000); // 30 second timeout
+
+    pendingLogins.set(requestId, { resolve, reject, timer });
+  });
 
   try {
-    const authBaseUrl = `https://${CONFIG.AUTHORIZATION_SERVER}`;
-    let cookies = '';
-    let loginState = '';
-    let codeVerifier = generatePKCEVerifier();
+    // Publish login request to Kafka (login-server will process it)
+    await publishLoginRequest(email, password, requestId, ipAddress, captchaCode, captchaState, flowId);
 
-    // Check if this is a captcha retry (we have stored cookies)
-    if (captchaCode && captchaState) {
-      const storedSession = captchaSessionStore.get(captchaState);
-      if (storedSession) {
-        console.log('[Auth] Resuming captcha session with stored cookies');
-        cookies = storedSession.cookies;
-        loginState = captchaState;
-        codeVerifier = storedSession.codeVerifier || codeVerifier;
-        captchaSessionStore.delete(captchaState);
-      } else {
-        console.log('[Auth] No stored session for captcha state, starting fresh');
-      }
-    }
+    logger.info('Login request sent to Kafka, waiting for response', {
+      trace_id: span?.spanContext().traceId,
+      request_id: requestId,
+      login_flow_id: flowId,
+      component: 'auth'
+    });
 
-    // Only do step 1 if we don't have cookies from a captcha session
-    if (!cookies) {
-      const state = generateState();
-      const scope = CONFIG.SCOPES.join(' ');
-      const codeChallenge = buildPKCEChallenge(codeVerifier);
+    // Wait for response from login-server via Kafka
+    const result = await loginPromise;
 
-      // Step 1: Initialize authorization request with PKCE
-      const authUrl = new URL(`https://${CONFIG.AUTHORIZATION_SERVER}/authorize`);
-      authUrl.searchParams.set('response_type', 'code');
-      authUrl.searchParams.set('client_id', CONFIG.CLIENT_ID);
-      authUrl.searchParams.set('redirect_uri', CONFIG.REDIRECT_URI);
-      authUrl.searchParams.set('scope', scope);
-      authUrl.searchParams.set('state', state);
-      authUrl.searchParams.set('audience', 'https://api.porsche.com');
-      authUrl.searchParams.set('response_mode', 'query');
-      authUrl.searchParams.set('code_challenge', codeChallenge);
-      authUrl.searchParams.set('code_challenge_method', 'S256');
-
-      console.log(`[Auth] Step 1: Initiating OAuth with PKCE`);
-      const authResponse = await fetch(authUrl.toString(), {
-        method: 'GET',
-        headers: { 'User-Agent': CONFIG.USER_AGENT },
-        redirect: 'manual'
+    // Handle captcha required response
+    if (result.error === 'captcha_required') {
+      logger.info('Captcha required (from login-server)', {
+        trace_id: span?.spanContext().traceId,
+        request_id: requestId,
+        login_flow_id: flowId,
+        component: 'auth'
       });
 
-      console.log(`[Auth] Step 1 response: ${authResponse.status}`);
-      cookies = mergeCookies(cookies, authResponse);
-
-      // Follow redirects to get to login page
-      let location = resolveUrl(authResponse.headers.get('location'), authBaseUrl);
-      console.log(`[Auth] Redirect to: ${location}`);
-      let loginPageHtml = '';
-
-      // Extract state from the redirect URL query params (most reliable method)
-      if (location) {
-        try {
-          const redirectUrl = new URL(location);
-          const urlState = redirectUrl.searchParams.get('state');
-          if (urlState) {
-            loginState = urlState;
-            console.log(`[Auth] Extracted state from redirect URL`);
-          }
-        } catch { /* ignore parse errors */ }
-
-        // Follow redirect chain to the actual login page, collecting cookies at each hop
-        let loginPageUrl = location;
-        let loginPageResponse;
-        for (let i = 0; i < 5; i++) {
-          loginPageResponse = await fetch(loginPageUrl, {
-            headers: {
-              'User-Agent': CONFIG.USER_AGENT,
-              'Cookie': cookies
-            },
-            redirect: 'manual'
-          });
-          cookies = mergeCookies(cookies, loginPageResponse);
-          console.log(`[Auth] Login page fetch ${i}: status=${loginPageResponse.status}`);
-          if (loginPageResponse.status === 302 || loginPageResponse.status === 301) {
-            loginPageUrl = resolveUrl(loginPageResponse.headers.get('location'), authBaseUrl);
-            console.log(`[Auth] Login page redirect to: ${loginPageUrl}`);
-          } else {
-            break;
-          }
-        }
-        loginPageHtml = await loginPageResponse.text();
-      } else {
-        loginPageHtml = await authResponse.text();
-      }
-
-      // Always try universal login context (ACUL pages embed state in base64 JSON)
-      const ulContext = extractUniversalLoginContext(loginPageHtml);
-      if (ulContext) {
-        console.log(`[Auth] Universal login context keys: ${Object.keys(ulContext).join(', ')}`);
-        if (ulContext.state) {
-          console.log(`[Auth] UL context state: ${ulContext.state.substring(0, 30)}...`);
-          console.log(`[Auth] URL state: ${loginState.substring(0, 30)}...`);
-          loginState = ulContext.state;
-          console.log(`[Auth] Using state from universal login context`);
-        }
-      } else {
-        console.log(`[Auth] No universal login context found, checking hidden input...`);
-        if (!loginState) {
-          const dom = new JSDOM(loginPageHtml);
-          const stateInput = dom.window.document.querySelector('input[name="state"]');
-          loginState = stateInput?.value || state;
-          console.log(`[Auth] Extracted state from ${stateInput ? 'hidden input' : 'generated fallback'}`);
-        }
-      }
+      return res.status(400).json({
+        error: 'Captcha required',
+        captchaRequired: true,
+        captchaImage: result.captcha_image,
+        captchaState: result.captcha_state,
+        loginFlowId: flowId  // Return flow ID so frontend can send it with captcha
+      });
     }
 
-    // Step 2: Submit email (identifier-first flow)
-    const effectiveState = captchaState || loginState;
+    // Handle successful login
+    if (result.success) {
+      // Create session with tokens received from login-server
+      const sessionId = crypto.randomBytes(32).toString('hex');
+      const { accessToken, refreshToken, expiresAt } = result.tokens;
 
-    console.log(`[Auth] Step 2: Submitting email${captchaCode ? ' with captcha' : ''} (state: ${effectiveState.substring(0, 20)}...)`);
-    const identifierUrl = `https://${CONFIG.AUTHORIZATION_SERVER}/u/login/identifier`;
+      tokenStore.set(sessionId, {
+        accessToken,
+        refreshToken,
+        expiresAt,
+        email: result.email
+      });
+      saveTokens(); // Persist to disk
 
-    const identifierBody = {
-      state: effectiveState,
-      username: email,
-      'js-available': 'true',
-      'webauthn-available': 'false',
-      'is-brave': 'false',
-      'webauthn-platform-available': 'false',
-      action: 'default'
-    };
+      // Record successful login and session creation
+      recordLoginAttempt(result.email, true, null, !!captchaCode);
+      recordSessionCreated(result.email);
 
-    // Add captcha if provided
-    if (captchaCode) {
-      identifierBody.captcha = captchaCode;
-    }
-
-    const identifierResponse = await fetch(identifierUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': CONFIG.USER_AGENT,
-        'Cookie': cookies
-      },
-      body: new URLSearchParams(identifierBody).toString(),
-      redirect: 'manual'
-    });
-
-    cookies = mergeCookies(cookies, identifierResponse);
-    console.log(`[Auth] Step 2 response: ${identifierResponse.status}`);
-
-    if (identifierResponse.status === 400) {
-      const errorHtml = await identifierResponse.text();
-      const errorContext = extractUniversalLoginContext(errorHtml);
-
-      // Check for captcha in ACUL context (new Auth0 Universal Login)
-      const captchaFromContext = errorContext?.screen?.captcha?.image;
-      // Also check legacy HTML captcha
-      const dom = new JSDOM(errorHtml);
-      const captchaImg = dom.window.document.querySelector('img[alt="captcha"]');
-      const captchaSrc = captchaFromContext || captchaImg?.getAttribute('src');
-
-      if (captchaSrc) {
-        console.log(`[Auth] Captcha required (source: ${captchaFromContext ? 'ACUL context' : 'HTML img'})`);
-
-        // Extract state from the error page context (may differ from original)
-        const captchaPageState = errorContext?.transaction?.state || effectiveState;
-
-        captchaSessionStore.set(captchaPageState, {
-          cookies,
-          email,
-          codeVerifier,
-          timestamp: Date.now()
-        });
-
-        // Clean up old captcha sessions (older than 5 minutes)
-        for (const [key, value] of captchaSessionStore.entries()) {
-          if (Date.now() - value.timestamp > 300000) {
-            captchaSessionStore.delete(key);
-          }
-        }
-
-        return res.status(400).json({
-          error: 'Captcha required',
-          captchaRequired: true,
-          captchaImage: captchaSrc,
-          captchaState: captchaPageState
-        });
-      }
-
-      // No captcha — check for other errors in context
-      const errorMsg = errorContext?.screen?.errors?.[0]?.message
-        || errorContext?.screen?.error?.message
-        || 'Invalid email address';
-      console.log(`[Auth] Step 2 error: ${errorMsg}`);
-      return res.status(400).json({ error: errorMsg });
-    }
-
-    // Step 2b: Follow redirect to password page (collects session cookies)
-    if (identifierResponse.status === 302) {
-      let idRedirect = resolveUrl(identifierResponse.headers.get('location'), authBaseUrl);
-      console.log(`[Auth] Step 2b: Following identifier redirect to: ${idRedirect}`);
-      for (let i = 0; i < 5 && idRedirect; i++) {
-        const idRedirectResp = await fetch(idRedirect, {
-          headers: { 'User-Agent': CONFIG.USER_AGENT, 'Cookie': cookies },
-          redirect: 'manual'
-        });
-        cookies = mergeCookies(cookies, idRedirectResp);
-        if (idRedirectResp.status === 302 || idRedirectResp.status === 301) {
-          idRedirect = resolveUrl(idRedirectResp.headers.get('location'), authBaseUrl);
-          console.log(`[Auth] Step 2b redirect ${i+1}: ${idRedirect}`);
-        } else {
-          const pwPageHtml = await idRedirectResp.text();
-          const pwDom = new JSDOM(pwPageHtml);
-          const pwStateInput = pwDom.window.document.querySelector('input[name="state"]');
-          if (pwStateInput?.value) {
-            console.log(`[Auth] Step 2b: Updated state from password page`);
-            loginState = pwStateInput.value;
-          }
-          break;
-        }
-      }
-    }
-
-    // Step 3: Submit password
-    console.log(`[Auth] Step 3: Submitting password`);
-    const passwordUrl = `https://${CONFIG.AUTHORIZATION_SERVER}/u/login/password`;
-    const passwordResponse = await fetch(passwordUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': CONFIG.USER_AGENT,
-        'Cookie': cookies
-      },
-      body: new URLSearchParams({
-        state: loginState,
-        username: email,
-        password: password,
-        action: 'default'
-      }).toString(),
-      redirect: 'manual'
-    });
-
-    cookies = mergeCookies(cookies, passwordResponse);
-    console.log(`[Auth] Step 3 response: ${passwordResponse.status}`);
-
-    if (passwordResponse.status === 400) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-
-    // Step 4: Follow redirects to get authorization code
-    // This may include passkey enrollment pages that need to be skipped
-    let codeLocation = resolveUrl(passwordResponse.headers.get('location'), authBaseUrl);
-    console.log(`[Auth] Step 4: Following redirects, starting at: ${codeLocation}`);
-    let authCode = null;
-
-    for (let i = 0; i < 15 && codeLocation && !authCode; i++) {
-      // Check if this URL contains the authorization code
-      if (codeLocation.includes('code=')) {
-        try {
-          const codeUrl = new URL(codeLocation);
-          authCode = codeUrl.searchParams.get('code');
-        } catch {
-          const codeMatch = codeLocation.match(/[?&]code=([^&]+)/);
-          if (codeMatch) authCode = codeMatch[1];
-        }
-        break;
-      }
-
-      const redirectResponse = await fetch(codeLocation, {
-        headers: {
-          'User-Agent': CONFIG.USER_AGENT,
-          'Cookie': cookies
-        },
-        redirect: 'manual'
+      logger.info('Login successful (via login-server)', {
+        ...getSessionContext(sessionId, result.email),
+        trace_id: span?.spanContext().traceId,
+        request_id: requestId,
+        login_flow_id: flowId,
+        withCaptcha: !!captchaCode,
+        component: 'auth'
       });
 
-      cookies = mergeCookies(cookies, redirectResponse);
-
-      if (redirectResponse.status === 302 || redirectResponse.status === 301 || redirectResponse.status === 303) {
-        codeLocation = resolveUrl(redirectResponse.headers.get('location'), authBaseUrl);
-        console.log(`[Auth] Step 4 redirect ${i+1}: ${codeLocation}`);
-      } else {
-        // Got an HTML page - check if it's a passkey enrollment prompt
-        const pageHtml = await redirectResponse.text();
-        const loginContext = extractUniversalLoginContext(pageHtml);
-
-        if (loginContext && (pageHtml.includes('passkey') || pageHtml.includes('webauthn'))) {
-          console.log('[Auth] Passkey enrollment page detected, skipping...');
-
-          // Extract state from the context or the page
-          const dom = new JSDOM(pageHtml);
-          const stateInput = dom.window.document.querySelector('input[name="state"]');
-          const passkeyState = stateInput?.value || loginState;
-
-          // Skip passkey enrollment
-          const skipResponse = await fetch(codeLocation, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/x-www-form-urlencoded',
-              'User-Agent': CONFIG.USER_AGENT,
-              'Cookie': cookies
-            },
-            body: new URLSearchParams({
-              state: passkeyState,
-              action: 'abort-passkey-enrollment',
-              'acul-sdk': '@auth0/auth0-acul-js@1.2.0'
-            }).toString(),
-            redirect: 'manual'
-          });
-
-          cookies = mergeCookies(cookies, skipResponse);
-          codeLocation = resolveUrl(skipResponse.headers.get('location'), authBaseUrl);
-          console.log(`[Auth] Passkey skip redirect: ${codeLocation}`);
-        } else {
-          console.log(`[Auth] Step 4: Got non-redirect page at ${codeLocation}`);
-          console.log(`[Auth] Page snippet: ${pageHtml.substring(0, 200)}`);
-          break;
-        }
-      }
+      return res.json({
+        sessionId,
+        expiresIn: Math.floor((expiresAt - Date.now()) / 1000)
+      });
     }
 
-    if (!authCode) {
-      console.log(`[Auth] Failed to obtain auth code. Last location: ${codeLocation}`);
-      return res.status(401).json({ error: 'Failed to obtain authorization code' });
-    }
-
-    console.log(`[Auth] Got authorization code, exchanging for tokens`);
-
-    // Step 5: Exchange code for tokens (with PKCE code_verifier)
-    const tokenUrl = `https://${CONFIG.AUTHORIZATION_SERVER}/oauth/token`;
-    const tokenBody = {
-      grant_type: 'authorization_code',
-      client_id: CONFIG.CLIENT_ID,
-      code: authCode,
-      redirect_uri: CONFIG.REDIRECT_URI,
-      code_verifier: codeVerifier
-    };
-
-    const tokenResponse = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': CONFIG.USER_AGENT
-      },
-      body: new URLSearchParams(tokenBody).toString()
+    // Handle failed login
+    logger.info('Login failed (via login-server)', {
+      trace_id: span?.spanContext().traceId,
+      request_id: requestId,
+      login_flow_id: flowId,
+      error: result.error,
+      component: 'auth'
     });
 
-    if (!tokenResponse.ok) {
-      const errorText = await tokenResponse.text();
-      console.error('Token exchange failed:', errorText);
-      return res.status(401).json({ error: 'Failed to exchange token' });
-    }
-
-    const tokens = await tokenResponse.json();
-
-    // Generate a session ID and store tokens
-    const sessionId = Math.random().toString(36).substring(2, 15) + Date.now().toString(36);
-    tokenStore.set(sessionId, {
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token,
-      expiresAt: Date.now() + (tokens.expires_in * 1000),
-      email
-    });
-    saveTokens(); // Persist to disk
-
-    res.json({
-      sessionId,
-      expiresIn: tokens.expires_in
+    return res.status(401).json({
+      error: result.error || 'Authentication failed'
     });
 
   } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ error: 'Authentication failed: ' + error.message });
+    // Clean up pending request on error
+    const pending = pendingLogins.get(requestId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingLogins.delete(requestId);
+    }
+
+    logger.error('Login error', {
+      trace_id: span?.spanContext().traceId,
+      request_id: requestId,
+      user_hash: hashEmail(email),
+      error: error.message,
+      stack: error.stack,
+      component: 'auth'
+    });
+    recordLoginAttempt(email, false, 'exception', !!captchaCode);
+    // Return generic error message to prevent information leakage
+    res.status(500).json({ error: 'Authentication failed. Please try again.' });
   }
 });
 
 // Refresh token endpoint
-app.post('/api/auth/refresh', async (req, res) => {
+app.post('/api/auth/refresh', authRateLimiter, async (req, res) => {
   const { sessionId } = req.body;
   const session = tokenStore.get(sessionId);
 
@@ -617,6 +424,7 @@ app.post('/api/auth/refresh', async (req, res) => {
     if (!tokenResponse.ok) {
       tokenStore.delete(sessionId);
       saveTokens(); // Persist deletion
+      recordTokenRefresh(session.email, false);
       return res.status(401).json({ error: 'Token refresh failed' });
     }
 
@@ -629,13 +437,28 @@ app.post('/api/auth/refresh', async (req, res) => {
     tokenStore.set(sessionId, session);
     saveTokens(); // Persist to disk
 
+    recordTokenRefresh(session.email, true);
+
+    logger.info('Token refreshed', {
+      ...getSessionContext(sessionId, session.email),
+      component: 'auth'
+    });
+
     res.json({
       expiresIn: tokens.expires_in
     });
 
   } catch (error) {
-    console.error('Refresh error:', error);
-    res.status(500).json({ error: 'Token refresh failed' });
+    logger.error('Token refresh failed', {
+      ...getSessionContext(sessionId, session?.email),
+      error: error.message,
+      stack: error.stack,
+      component: 'auth'
+    });
+    if (session?.email) {
+      recordTokenRefresh(session.email, false);
+    }
+    res.status(500).json({ error: 'Token refresh failed. Please log in again.' });
   }
 });
 
@@ -654,11 +477,14 @@ function requireAuth(req, res, next) {
   }
 
   req.session = session;
+  req.sessionId = sessionId;
+  // Attach session context for logging
+  req.sessionContext = getSessionContext(sessionId, session.email);
   next();
 }
 
 // Get vehicles list
-app.get('/api/vehicles', requireAuth, async (req, res) => {
+app.get('/api/vehicles', apiRateLimiter, requireAuth, async (req, res) => {
   try {
     const response = await fetch(`${CONFIG.API_BASE_URL}/connect/v1/vehicles`, {
       headers: {
@@ -670,41 +496,40 @@ app.get('/api/vehicles', requireAuth, async (req, res) => {
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Vehicles API error:', errorText);
+      logger.error('Vehicles API error', {
+        ...req.sessionContext,
+        error: errorText,
+        status: response.status,
+        component: 'api'
+      });
       return res.status(response.status).json({ error: 'Failed to fetch vehicles' });
     }
 
     const vehicles = await response.json();
 
     // Log vehicle info for each vehicle
-    console.log('\n========== VEHICLE INFO ==========');
-    for (const vehicle of vehicles) {
-      console.log('VIN:', vehicle.vin);
-      console.log('Model Name:', vehicle.modelName);
-      console.log('Model Type:', JSON.stringify(vehicle.modelType, null, 2));
-      console.log('System Info:', JSON.stringify(vehicle.systemInfo, null, 2));
-      console.log('Color:', vehicle.color);
-      console.log('Connect:', JSON.stringify(vehicle.connect, null, 2));
-      console.log('Vehicle User Type:', vehicle.vehicleUserType);
-      console.log('Grey Connect Store URL:', vehicle.greyConnectStoreURL);
-      console.log('Timestamp:', vehicle.timestamp);
-      console.log('Commands:', vehicle.commands?.map(c => c.id || c).join(', '));
-      console.log('Measurements:', vehicle.measurements?.map(m => m.key || m).join(', '));
-      console.log('All keys:', Object.keys(vehicle));
-      console.log('-----------------------------------');
-    }
-    console.log('===================================\n');
+    logger.debug('Fetched vehicles', {
+      ...req.sessionContext,
+      count: vehicles.length,
+      vins: vehicles.map(v => v.vin),
+      component: 'api'
+    });
 
     res.json(vehicles);
 
   } catch (error) {
-    console.error('Vehicles error:', error);
-    res.status(500).json({ error: 'Failed to fetch vehicles' });
+    logger.error('Failed to fetch vehicles', {
+      ...req.sessionContext,
+      error: error.message,
+      stack: error.stack,
+      component: 'api'
+    });
+    res.status(500).json({ error: 'Unable to retrieve vehicle data. Please try again.' });
   }
 });
 
 // Get vehicle overview (status, battery, location, etc.)
-app.get('/api/vehicles/:vin/overview', requireAuth, async (req, res) => {
+app.get('/api/vehicles/:vin/overview', apiRateLimiter, requireAuth, async (req, res) => {
   const { vin } = req.params;
 
   try {
@@ -727,25 +552,28 @@ app.get('/api/vehicles/:vin/overview', requireAuth, async (req, res) => {
     const data = await response.json();
 
     // Log overview measurements
-    console.log('\n========== VEHICLE OVERVIEW ==========');
-    console.log('VIN:', data.vin);
-    if (data.measurements) {
-      for (const m of data.measurements) {
-        console.log(`${m.key}:`, JSON.stringify(m.value, null, 2));
-      }
-    }
-    console.log('=======================================\n');
+    logger.debug('Vehicle overview', {
+      ...req.sessionContext,
+      vin: data.vin,
+      measurements: data.measurements?.map(m => m.key),
+      component: 'api'
+    });
 
     res.json(data);
 
   } catch (error) {
-    console.error('Overview error:', error);
-    res.status(500).json({ error: 'Failed to fetch vehicle overview' });
+    logger.error('Failed to fetch vehicle overview', {
+      ...req.sessionContext,
+      error: error.message,
+      vin,
+      component: 'api'
+    });
+    res.status(500).json({ error: 'Unable to retrieve vehicle overview. Please try again.' });
   }
 });
 
 // Get trip statistics
-app.get('/api/vehicles/:vin/trips', requireAuth, async (req, res) => {
+app.get('/api/vehicles/:vin/trips', apiRateLimiter, requireAuth, async (req, res) => {
   const { vin } = req.params;
   // type parameter available for future filtering: 'short' or 'long'
 
@@ -769,35 +597,29 @@ app.get('/api/vehicles/:vin/trips', requireAuth, async (req, res) => {
     const data = await response.json();
 
     // Log the response structure for debugging
-    console.log('[Trips] API response keys:', Object.keys(data));
-    if (data.measurements) {
-      console.log('[Trips] Measurements found:', data.measurements.map(m => m.key));
-      for (const m of data.measurements) {
-        if (m.value?.list) {
-          console.log(`[Trips] ${m.key} has ${m.value.list.length} entries in list`);
-          if (m.value.list.length > 0) {
-            console.log(`[Trips] ${m.key} first entry:`, JSON.stringify(m.value.list[0], null, 2));
-          }
-        } else if (m.value?.entries) {
-          console.log(`[Trips] ${m.key} has ${m.value.entries.length} entries`);
-        } else if (m.value) {
-          console.log(`[Trips] ${m.key} value:`, JSON.stringify(m.value, null, 2).slice(0, 500));
-        }
-      }
-    } else {
-      console.log('[Trips] Full response:', JSON.stringify(data, null, 2).slice(0, 2000));
-    }
+    logger.debug('Trips API response', {
+      ...req.sessionContext,
+      vin,
+      keys: Object.keys(data),
+      measurements: data.measurements?.map(m => m.key),
+      component: 'api'
+    });
 
     res.json(data);
 
   } catch (error) {
-    console.error('Trips error:', error);
-    res.status(500).json({ error: 'Failed to fetch trips' });
+    logger.error('Failed to fetch trips', {
+      ...req.sessionContext,
+      error: error.message,
+      vin,
+      component: 'api'
+    });
+    res.status(500).json({ error: 'Unable to retrieve trip data. Please try again.' });
   }
 });
 
 // Get full vehicle status (all measurements)
-app.get('/api/vehicles/:vin/status', requireAuth, async (req, res) => {
+app.get('/api/vehicles/:vin/status', apiRateLimiter, requireAuth, async (req, res) => {
   const { vin } = req.params;
 
   try {
@@ -819,101 +641,30 @@ app.get('/api/vehicles/:vin/status', requireAuth, async (req, res) => {
 
     const data = await response.json();
 
-    // Log comprehensive vehicle status
-    console.log('\n' + '='.repeat(60));
-    console.log('              FULL VEHICLE STATUS');
-    console.log('='.repeat(60));
-    console.log('VIN:', data.vin);
-    console.log('Model:', data.modelName);
-    console.log('-'.repeat(60));
-
-    if (data.measurements) {
-      // Group measurements by category for cleaner output
-      const battery = [];
-      const doors = [];
-      const tires = [];
-      const climate = [];
-      const service = [];
-      const other = [];
-
-      for (const m of data.measurements) {
-        if (m.key.includes('BATTERY') || m.key.includes('CHARGING') || m.key.includes('E_RANGE') || m.key === 'RANGE') {
-          battery.push(m);
-        } else if (m.key.includes('OPEN_STATE') || m.key.includes('LOCK_STATE')) {
-          doors.push(m);
-        } else if (m.key.includes('TIRE')) {
-          tires.push(m);
-        } else if (m.key.includes('CLIMAT') || m.key.includes('HEATING') || m.key.includes('HVAC')) {
-          climate.push(m);
-        } else if (m.key.includes('SERVICE') || m.key.includes('OIL')) {
-          service.push(m);
-        } else {
-          other.push(m);
-        }
-      }
-
-      const formatValue = (val) => {
-        const str = JSON.stringify(val, null, 2);
-        return str ? str.replace(/\n/g, '\n    ') : 'null';
-      };
-
-      if (battery.length > 0) {
-        console.log('\n📋 BATTERY & CHARGING:');
-        for (const m of battery) {
-          console.log(`  ${m.key}:`, formatValue(m.value));
-        }
-      }
-
-      if (doors.length > 0) {
-        console.log('\n🚪 DOORS, WINDOWS & LIDS:');
-        for (const m of doors) {
-          console.log(`  ${m.key}:`, JSON.stringify(m.value) || 'null');
-        }
-      }
-
-      if (tires.length > 0) {
-        console.log('\n🛞 TIRE PRESSURE:');
-        for (const m of tires) {
-          console.log(`  ${m.key}:`, formatValue(m.value));
-        }
-      }
-
-      if (climate.length > 0) {
-        console.log('\n❄️ CLIMATE:');
-        for (const m of climate) {
-          console.log(`  ${m.key}:`, JSON.stringify(m.value) || 'null');
-        }
-      }
-
-      if (service.length > 0) {
-        console.log('\n🔧 SERVICE:');
-        for (const m of service) {
-          console.log(`  ${m.key}:`, JSON.stringify(m.value) || 'null');
-        }
-      }
-
-      if (other.length > 0) {
-        console.log('\n📍 OTHER:');
-        for (const m of other) {
-          const val = JSON.stringify(m.value) || 'null';
-          // Truncate very long values
-          console.log(`  ${m.key}:`, val.length > 200 ? val.slice(0, 200) + '...' : val);
-        }
-      }
-    }
-
-    console.log('\n' + '='.repeat(60) + '\n');
+    logger.debug('Full vehicle status', {
+      ...req.sessionContext,
+      vin: data.vin,
+      model: data.modelName,
+      measurements: data.measurements?.map(m => m.key),
+      measurementCount: data.measurements?.length || 0,
+      component: 'api'
+    });
 
     res.json(data);
 
   } catch (error) {
-    console.error('Status error:', error);
-    res.status(500).json({ error: 'Failed to fetch vehicle status' });
+    logger.error('Failed to fetch vehicle status', {
+      ...req.sessionContext,
+      error: error.message,
+      vin,
+      component: 'api'
+    });
+    res.status(500).json({ error: 'Unable to retrieve vehicle status. Please try again.' });
   }
 });
 
 // Get vehicle capabilities
-app.get('/api/vehicles/:vin/capabilities', requireAuth, async (req, res) => {
+app.get('/api/vehicles/:vin/capabilities', apiRateLimiter, requireAuth, async (req, res) => {
   const { vin } = req.params;
 
   try {
@@ -930,33 +681,39 @@ app.get('/api/vehicles/:vin/capabilities', requireAuth, async (req, res) => {
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.log('\n' + '='.repeat(60));
-      console.log('              VEHICLE CAPABILITIES');
-      console.log('='.repeat(60));
-      console.log('  ⚠️  Capabilities endpoint not available for this vehicle');
-      console.log('  (This is normal - not all vehicles/regions support this)');
-      console.log('='.repeat(60) + '\n');
+      logger.info('Capabilities endpoint not available for this vehicle', {
+        ...req.sessionContext,
+        vin,
+        status: response.status,
+        component: 'api'
+      });
       return res.status(response.status).json({ error: 'Capabilities not available', details: errorText });
     }
 
     const data = await response.json();
 
-    console.log('\n' + '='.repeat(60));
-    console.log('              VEHICLE CAPABILITIES');
-    console.log('='.repeat(60));
-    console.log(JSON.stringify(data, null, 2));
-    console.log('='.repeat(60) + '\n');
+    logger.debug('Vehicle capabilities', {
+      ...req.sessionContext,
+      vin,
+      capabilities: Object.keys(data),
+      component: 'api'
+    });
 
     res.json(data);
 
   } catch (error) {
-    console.error('Capabilities error:', error);
-    res.status(500).json({ error: 'Failed to fetch capabilities' });
+    logger.error('Failed to fetch vehicle capabilities', {
+      ...req.sessionContext,
+      error: error.message,
+      vin,
+      component: 'api'
+    });
+    res.status(500).json({ error: 'Unable to retrieve vehicle capabilities. Please try again.' });
   }
 });
 
 // Get vehicle pictures
-app.get('/api/vehicles/:vin/pictures', requireAuth, async (req, res) => {
+app.get('/api/vehicles/:vin/pictures', apiRateLimiter, requireAuth, async (req, res) => {
   const { vin } = req.params;
 
   try {
@@ -973,29 +730,36 @@ app.get('/api/vehicles/:vin/pictures', requireAuth, async (req, res) => {
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Pictures API error:', errorText);
+      logger.error('Pictures API error', {
+        ...req.sessionContext,
+        error: errorText,
+        vin,
+        status: response.status,
+        component: 'api'
+      });
       return res.status(response.status).json({ error: 'Failed to fetch pictures' });
     }
 
     const data = await response.json();
 
-    console.log('\n' + '='.repeat(60));
-    console.log('              VEHICLE PICTURES');
-    console.log('='.repeat(60));
-    if (Array.isArray(data)) {
-      for (const pic of data) {
-        console.log(`  ${pic.view || pic.perspective || 'unknown'}:`, pic.url || pic);
-      }
-    } else {
-      console.log(JSON.stringify(data, null, 2));
-    }
-    console.log('='.repeat(60) + '\n');
+    logger.debug('Vehicle pictures', {
+      ...req.sessionContext,
+      vin,
+      count: Array.isArray(data) ? data.length : 'N/A',
+      views: Array.isArray(data) ? data.map(p => p.view || p.perspective || 'unknown') : [],
+      component: 'api'
+    });
 
     res.json(data);
 
   } catch (error) {
-    console.error('Pictures error:', error);
-    res.status(500).json({ error: 'Failed to fetch pictures' });
+    logger.error('Failed to fetch pictures', {
+      ...req.sessionContext,
+      error: error.message,
+      vin,
+      component: 'api'
+    });
+    res.status(500).json({ error: 'Unable to retrieve vehicle pictures. Please try again.' });
   }
 });
 
@@ -1004,7 +768,11 @@ app.post('/api/auth/logout', (req, res) => {
   const { sessionId } = req.body;
   const session = tokenStore.get(sessionId);
   if (session) {
-    console.log(`[Auth] Logging out ${session.email}`);
+    logger.info('User logged out', {
+      ...getSessionContext(sessionId, session.email),
+      component: 'auth'
+    });
+    recordSessionTerminated(session.email);
   }
   tokenStore.delete(sessionId);
   saveTokens(); // Persist deletion
@@ -1019,14 +787,82 @@ app.get('/api/health', (req, res) => {
 // Bind to 0.0.0.0 to allow access from other devices on the local network (e.g., mobile testing)
 // This is safe as this server is for LOCAL DEVELOPMENT ONLY and is never deployed.
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Porsche Connect proxy server running on port ${PORT} (all interfaces)`);
-  console.log(`API endpoints:`);
-  console.log(`  POST /api/auth/login - Authenticate with Porsche Connect`);
-  console.log(`  POST /api/auth/refresh - Refresh access token`);
-  console.log(`  GET  /api/vehicles - List vehicles`);
-  console.log(`  GET  /api/vehicles/:vin/overview - Get vehicle status (basic)`);
-  console.log(`  GET  /api/vehicles/:vin/status - Get full vehicle status (all measurements)`);
-  console.log(`  GET  /api/vehicles/:vin/capabilities - Get vehicle capabilities`);
-  console.log(`  GET  /api/vehicles/:vin/pictures - Get vehicle pictures`);
-  console.log(`  GET  /api/vehicles/:vin/trips - Get trip statistics`);
+  logger.info('Porsche Connect proxy server started', {
+    port: PORT,
+    interface: 'all interfaces (0.0.0.0)',
+    component: 'server',
+    endpoints: [
+      'POST /api/auth/login',
+      'POST /api/auth/refresh',
+      'GET /api/vehicles',
+      'GET /api/vehicles/:vin/overview',
+      'GET /api/vehicles/:vin/status',
+      'GET /api/vehicles/:vin/capabilities',
+      'GET /api/vehicles/:vin/pictures',
+      'GET /api/vehicles/:vin/trips'
+    ]
+  });
+
+  // Start Kafka consumer for login responses
+  startLoginResponseConsumer().catch(error => {
+    logger.error('Failed to start Kafka consumer', {
+      error: error.message,
+      component: 'server'
+    });
+  });
 });
+
+/**
+ * Start Kafka consumer to receive login responses from login-server
+ */
+async function startLoginResponseConsumer() {
+  logger.info('Starting Kafka response consumer', { component: 'kafka-consumer' });
+
+  const consumer = await getConsumer('main-server-response-group');
+  await consumer.subscribe({ topics: ['auth.login.response'], fromBeginning: false });
+
+  logger.info('Subscribed to auth.login.response topic', { component: 'kafka-consumer' });
+
+  await consumer.run({
+    eachMessage: async ({ topic, partition, message }) => {
+      try {
+        const payload = JSON.parse(message.value.toString());
+        const { request_id, success, tokens, email, error, captcha_image, captcha_state } = payload;
+
+        logger.info('Received login response from Kafka', {
+          trace_id: payload.trace_id,
+          request_id,
+          success,
+          component: 'kafka-consumer'
+        });
+
+        // Find the pending login request
+        const pending = pendingLogins.get(request_id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingLogins.delete(request_id);
+
+          // Resolve the promise with the result
+          pending.resolve({
+            success,
+            tokens,
+            email,
+            error,
+            captcha_image,
+            captcha_state
+          });
+        } else {
+          logger.warn('Received response for unknown request_id', {
+            request_id,
+            component: 'kafka-consumer'
+          });
+        }
+      } catch (error) {
+        logger.error('Error processing login response', {
+          error: error.message,
+          component: 'kafka-consumer'
+        });
+      }
+    },
+  });
+}

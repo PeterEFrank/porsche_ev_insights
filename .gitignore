@@ -26,5 +26,12 @@ dist-ssr
 # Claude
 .claude/
 
-# Server tokens (sensitive)
+# Server tokens and environment variables (sensitive)
 server/.tokens.json
+server/.env
+login-server/.env
+.sessions/
+*.enc
+
+# Kafka/Docker
+kafka-data/
