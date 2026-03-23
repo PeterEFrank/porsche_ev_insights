@@ -10,7 +10,7 @@ import { NodeSDK } from '@opentelemetry/sdk-node';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-grpc';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-grpc';
-import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
+import { PeriodicExportingMetricReader, AggregationTemporality } from '@opentelemetry/sdk-metrics';
 import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
 import { resourceFromAttributes, defaultResource } from '@opentelemetry/resources';
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions';
@@ -54,16 +54,20 @@ const logExporter = new OTLPLogExporter({
 const logProcessor = new BatchLogRecordProcessor(logExporter);
 
 // Configure the OTLP metrics exporter with gRPC
+// Use CUMULATIVE temporality preference to fix compatibility issues with the backend
 const metricExporter = new OTLPMetricExporter({
   url: 'https://observability-auth-proxy-otlp.prod01.useast2.kubernetes.aws.cudaops.com:443',
   metadata,  // Use same metadata with bearer token
   timeoutMillis: 10000,
+  temporalityPreference: AggregationTemporality.CUMULATIVE,
 });
 
 // Create metric reader for periodic export
+// Use CUMULATIVE temporality to fix "invalid temporality and type combination" errors
 const metricReader = new PeriodicExportingMetricReader({
   exporter: metricExporter,
   exportIntervalMillis: 60000, // Export every 60 seconds
+  exportTimeoutMillis: 30000,
 });
 
 // Configure service resource attributes
